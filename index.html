@@ -2683,13 +2683,15 @@ const MOD_BY_ID = Object.fromEntries(MODULES.map(m=>[m.id,m]));
    流水账：001 版本号改分段格式 / 002 侧栏瘦身+回首页+单词本 Markdown /
    003 侧栏 sticky 滚到底被拽走（body 那 40px 底距挪进 .content，见 body 规则上方注释）/
    004 单词本「释义」也开 Markdown（表单工具栏 + 四处展示端，见 .fc-meaning.md-flat 注释）。
+   2026-12-04：001 修「另一个标签页拉取把刚加的单词盖掉」——
+     pullData 改为列表并集 + 跳过跨标签页的 pending_sync_keys + storage 事件刷新 AppData。
    ⚠ 位置变更（2026-10-08）：原先渲染在侧栏「最近同步 hh:mm」下面，为了给侧栏腾高度
    （用户要求「不想要下拉条」）搬到了个人中心页底部 —— 由 renderProfile() 直接输出。
    代价**已与用户确认**：以后看版本号要「点左侧栏底部的用户卡进个人中心」，
    不再是一眼可见；用户说「没修复」时要先确认这一步再往代码里找。
    2026-10-06 之前的改动没有编号，统一并入 20261006001。
    旧编号 V20261006002（2026-10-06 第三轮）之后即为本格式，旧串不再复用。 */
-const APP_VERSION = 'v2026.1019.002';   // 2026-10-19：定投模拟器加 5/10/15 年、双区图与红绿指数线
+const APP_VERSION = 'v2026.1204.001';   // 2026-12-04：修「另一个标签页拉取把刚加的单词盖掉」（pull 并集 + 跨页 pending + storage 同步）
 
 /* ---------- 2. 存储（云端为唯一真相源，本地 localStorage 仅作离线缓存） ---------- */
 const PREFIX = 'wb_';
@@ -2849,6 +2851,28 @@ function mergeListUnion(localMap, remoteMap, tombMap){
     const rec = localMap.has(id) ? localMap.get(id) : r;
     if(dead(id, rec)) continue;
     out.push(rec);
+  }
+  for(const [id, l] of localMap){
+    if(remoteMap.has(id)) continue;
+    if(dead(id, l)) continue;
+    out.push(l);
+  }
+  return out;
+}
+/* 拉取用：云端顺序当骨架、同 id 用云端那份（云端是真相源），但**本地独有的记录必须留下**。
+   为什么拉取也要并集：另一个标签页 / 旧设备拿到的云端可能比本机滞后，整份覆盖会把
+   「还没传上云、只在本机」的新记录删掉 —— 2026-12-04 cena 事故的入口就是这里：
+   同一浏览器的 B 页做了一次 pullData，用云端 247 条盖掉了 A 页刚加、还没上传的 248 条。 */
+function mergeListForPull(localMap, remoteMap, tombMap){
+  const dead = (id, rec)=>{
+    if(!tombMap.has(id)) return false;
+    const born = Number(rec && rec._created) || 0;
+    return tombMap.get(id) > born;
+  };
+  const out = [];
+  for(const [id, r] of remoteMap){
+    if(dead(id, r)) continue;
+    out.push(r);
   }
   for(const [id, l] of localMap){
     if(remoteMap.has(id)) continue;
@@ -13644,6 +13668,20 @@ function mergeForKey(key, localRaw, remoteRaw, remoteTombRaw){
   return { value: localRaw, adopt: false };
 }
 
+// 拉取时单个键的取值。方向与上传端的 mergeForKey 相反：
+//   · 列表类：云端 ∪ 本地（同 id 用云端版本）− 两端墓碑
+//   · 墓碑键：两端并集 + 同 id 取最新时间
+//   · 其它形状（字符串 / 对象 / 设置类）：采用云端值（云端是真相源）
+// ⚠ 形状不认识时**不能**照搬 mergeForKey 的「保留本地」——那是上传方向的兜底，
+//   拉取方向必须采用云端，否则这类键会永远拉不下来。
+function pullValueForKey(key, localRaw, remoteRaw, remoteTombRaw){
+  if(key === TOMB_KEY) return mergeTombs(localRaw, remoteRaw);
+  const L = listById(safeParse(localRaw));
+  const R = listById(safeParse(remoteRaw));
+  if(L && R) return JSON.stringify(mergeListForPull(L, R, tombForMerge(key, remoteTombRaw)));
+  return remoteRaw;
+}
+
 function scheduleSync(){
   if(!supabaseClient || !currentUser) return;
   if(_syncTimer) clearTimeout(_syncTimer);
@@ -13714,14 +13752,24 @@ async function pullData(){
     if(error){ console.warn('pull failed', error); return null; }
     if(data && data.payload){
       const remote = data.payload;
+      // 跨标签页的「还没传完」清单（pending_sync_keys 是同一浏览器共享的）。
+      // 只跳过本页内存里的 dirtyKeys 不够：B 页的 dirtyKeys 永远是空的，
+      // 它一次自动拉取就会把 A 页刚加、还没上传的记录整份盖掉（2026-12-04 cena 事故）。
+      const pendingSet = new Set(loadPendingKeys(currentUser.id));
+      // 云端墓碑一次取出：列表合并时不论键的遍历顺序，都能看到远端的删除。
+      const remoteTombRaw = remote[TOMB_KEY];
       suppressSync = true; // 用原始 _rawSet 写入，不污染 dirtyKeys、不触发上传
       try{
         for(const k in remote){
-          if(dirtyKeys.has(k)) continue; // 本地有未上传修改，保留内存/本地值，不被远端旧值覆盖
+          // 本页有未上传修改 / 别的标签页还没传完 → 都保留本地值，不被远端旧值覆盖
+          if(dirtyKeys.has(k) || pendingSet.has(k)) continue;
           const v = remote[k];
           try{
-            AppData[k] = (typeof v === 'string') ? safeParse(v) : v;
-            _rawSet(k, typeof v === 'string' ? v : JSON.stringify(v));
+            const remoteRaw = (typeof v === 'string') ? v : JSON.stringify(v);
+            // 列表类走并集（见 pullValueForKey 注释）：滞后的云端不能删掉本机独有的记录。
+            const out = pullValueForKey(k, localStorage.getItem(k), remoteRaw, remoteTombRaw);
+            AppData[k] = safeParse(out);
+            _rawSet(k, out);
           }catch(e){
             // 单个键写不进去（配额满 / 隐私模式 / 值损坏）不能带走其它键，更不能带走抑制开关：
             // 以前这里一抛，下面的 suppressSync=false 就永远执行不到，之后整场会话的本地修改
@@ -13778,6 +13826,23 @@ function ensureVisibleFallback(){
       try{ writeTz(true); }catch(e){}
       pullData().then(()=>{ if(typeof currentView !== 'undefined' && currentView) navigate(currentView); });
     }
+  });
+}
+/* ---------- 跨标签页内存缓存同步（2026-12-04） ----------
+   AppData 是每个标签页各自的内存缓存，而 getData 优先读它。同一个浏览器的另一个
+   标签页写入新值后，本页的 AppData 不会自动更新 —— 旧标签页随后一次 saveList
+   （比如用户在里面点了一次复习）就会拿它手里那份旧数组覆盖共享的 localStorage，
+   把别页刚加、还没上传的词删掉。storage 事件只会在**其它**标签页写入时触发，
+   正好用来把新值同步进本页缓存；本页自己的写入已经在 setData 里更新过了。 */
+let _storageBound = false;
+function ensureStorageSync(){
+  if(_storageBound) return;
+  _storageBound = true;
+  window.addEventListener('storage', (e)=>{
+    if(!e || typeof e.key !== 'string') return;
+    if(e.key.indexOf(PREFIX) !== 0) return;   // 只管业务键；pending_sync_keys 不带 wb_ 前缀
+    if(e.newValue === null) delete AppData[e.key];
+    else AppData[e.key] = safeParse(e.newValue);
   });
 }
 function showAuthOverlay(){ const el=document.getElementById('auth-overlay'); if(el) el.classList.remove('hide'); }
@@ -14003,6 +14068,9 @@ async function start(){
       scheduleSync();
     }
   };
+  // 同一浏览器多标签页共享 localStorage：别的页面写入业务键时，同步本页的 AppData 缓存，
+  // 避免旧标签页拿过期数组再写回去（与云端是否可用无关，纯本地就要绑上）。
+  ensureStorageSync();
   // 初始化 Supabase（多 CDN 兜底加载 SDK）
   if(SUPABASE_CONFIG.url && SUPABASE_CONFIG.anonKey){
     const ok = await loadSupabaseSDK();
